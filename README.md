@@ -1,0 +1,22 @@
+# Inventra AI
+LearnDepth Python internship project. Local single-admin Flask/SQLite application.
+
+## Windows setup
+Open the extracted Inventra-AI folder in VS Code terminal:
+```
+python -m venv .venv
+.venv\Scripts\activate
+pip install -r requirements.txt
+python app.py
+```
+Open http://127.0.0.1:5000. Set GROQ_API_KEY in .env (https://console.groq.com/keys) and restart for AI assistant. Never commit .env. If the default model is unavailable, set GROQ_MODEL to an available chat model in your Groq account.
+
+Import static/sample.csv, add stock via purchase transactions, then record sales. Forecast is a documented moving-average baseline, not a trained ML model. Anomaly detection uses a simple statistical threshold. Reports are CSV. SQLite persists locally; hosted deployment requires persistent storage. No authentication is included; do not expose publicly without adding authentication, CSRF protection and access controls. For production use a WSGI server, e.g. gunicorn app:app on Linux.
+
+V4: CSV imports use 10,000-row batches in a single atomic transaction. Forecast aggregation avoids scanning all movements for each product. Large dashboards still require memory proportional to inventory size.
+
+## Dashboard fix (V5)
+The dashboard loads a small summary immediately and retrieves 100 products, forecasts, alerts or transactions per page. Search by code, product name or category; use pagination to browse the complete database. For stock movements, search for and select an active product from the paginated product list. The overview displays exact inventory totals, a preview of the first 50 low-stock products and top 20 sellers. All inventory and transaction records remain accessible, and CSV reports stream in batches. No database reset or CSV re-import is needed.
+
+## Deploy to Render
+Upload the contents of this directory to a GitHub repository (inventory.db is intentionally included as the starting dataset; review it for private data before publishing). Create a Python Web Service or use the included render.yaml Blueprint. Build: `pip install -r requirements.txt`. Start: `gunicorn --bind 0.0.0.0:$PORT --workers 1 --threads 4 --timeout 120 app:app`. Set PYTHON_VERSION=3.11.11, GROQ_API_KEY to your own key, and DEMO_PASSWORD to a strong password. Sign in as admin with that password. Health endpoint: /health. Free Render storage is ephemeral: changes to inventory may disappear on restart or redeploy. For durable storage, use a paid persistent disk and copy the seed database to the disk before setting DATABASE_PATH to its absolute path. This is a shared-password demo, not a multi-user production security system. Rotate any API key previously included in a ZIP or shared elsewhere.

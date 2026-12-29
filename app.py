@@ -18,21 +18,13 @@ def rows(c,q,args=()): return [dict(r) for r in c.execute(q,args)]
 @app.get('/health')
 def health(): return jsonify(status='ok')
 
+# Public demo: no visitor sign-in is required. Reject cross-origin browser writes.
 @app.before_request
-def hosted_access():
- if request.path == '/health': return None
- password = os.getenv('DEMO_PASSWORD', '')
- if os.getenv('RENDER') and not password:
-  return Response('Set DEMO_PASSWORD in Render environment settings.', status=503)
- if password:
-  import hmac
-  auth = request.authorization
-  if not auth or not hmac.compare_digest((auth.username or '').encode(), b'admin') or not hmac.compare_digest((auth.password or '').encode(), password.encode()):
-   return Response('Authentication required', 401, {'WWW-Authenticate': 'Basic realm="Inventra AI"'})
-  if request.method not in ('GET', 'HEAD', 'OPTIONS'):
-   origin = request.headers.get('Origin')
-   if request.headers.get('Sec-Fetch-Site') == 'cross-site' or (origin and origin.rstrip('/') != request.host_url.rstrip('/') and origin.rstrip('/') != 'https://' + request.host):
-    return jsonify(error='Cross-origin write rejected'), 403
+def reject_cross_origin_writes():
+ if request.method not in ('GET', 'HEAD', 'OPTIONS'):
+  origin = request.headers.get('Origin')
+  if request.headers.get('Sec-Fetch-Site') == 'cross-site' or (origin and origin.rstrip('/') != request.host_url.rstrip('/') and origin.rstrip('/') != 'https://' + request.host):
+   return jsonify(error='Cross-origin write rejected'), 403
 
 @app.route('/')
 def home(): return render_template('index.html')
@@ -205,7 +197,7 @@ def report(kind):
 @app.post('/api/chat')
 def chat():
  key=os.getenv('GROQ_API_KEY',''); question=request.json.get('question','').strip()
- if not key or key.startswith('your_'): return jsonify(error='Configure GROQ_API_KEY in .env and restart.'),400
+ if not key or key.startswith('your_'): return jsonify(error='Configure GROQ_API_KEY in your environment and restart.'),400
  if not question: raise ValueError('Enter a question')
  from groq import Groq
  with db() as c: context=rows(c,'SELECT code,name,category,qty,threshold,price FROM products WHERE active=1 LIMIT 200'); sales=rows(c,"SELECT products.name,SUM(movements.qty) AS units FROM movements JOIN products ON products.id=product WHERE kind='sale' GROUP BY product ORDER BY units DESC LIMIT 50")

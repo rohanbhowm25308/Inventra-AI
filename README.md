@@ -533,6 +533,6 @@ Built with AI, Python, Flask, Generative AI & Predictive Analytics.
 
 [![Live Website](https://img.shields.io/badge/EXPLORE-INVENTRA_AI-0078FF?style=for-the-badge)](https://inventra-ai-yfad.onrender.com)
 
-© 2026 Inventra AI | Rohan Bhowmik
+© Inventra AI | Rohan Bhowmik
 
 </div>

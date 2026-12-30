@@ -11,3 +11,5 @@ services:
         value: 3.11.11
       - key: GROQ_API_KEY
         sync: false
+      - key: MAX_CSV_MB
+        value: '512'

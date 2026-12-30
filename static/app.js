@@ -142,7 +142,7 @@ function render() {
     html=panel('Groq business assistant',`<p>Ask about inventory, sales or restocking.</p><form id="chat">${input('question','Which products need restocking?')}<button type="submit">Ask AI</button></form><div id="answer" style="white-space:pre-wrap"></div>`);
   }
   if(page==='Import & reports') {
-    html=panel('Import product CSV',`<p>Required columns: code, name, price. Optional: category, threshold, supplier (ID). Stock is recorded separately.</p><form id="import"><label class="dropzone" id="dropzone"><input id="csvfile" type="file" name="file" accept=".csv,text/csv" required><span class="upload-icon">⇧</span><strong id="filename">Drop your CSV here</strong><span>or browse files · UTF-8 CSV · no fixed size limit</span><span class="browse">Choose CSV file</span></label><label for="import-mode" class="import-mode-label">Import mode</label><select id="import-mode" name="mode" aria-label="Import mode"><option value="replace">Replace existing product dataset</option><option value="append">Add or update products</option></select><p class="inline-message">Replace removes previous products and stock transactions after a valid import. Add or update retains current records.</p><button id="uploadbtn">Import products</button><div id="uploadstate" role="status"></div><progress id="uploadprogress" max="100" value="0" hidden></progress></form><a class="btn" href="/static/sample.csv" download>Sample CSV</a>`)
+    html=panel('Import product CSV',`<p>Required columns: code, name, price. Optional: category, threshold, supplier (ID). Stock is recorded separately.</p><form id="import"><label class="dropzone" id="dropzone"><input id="csvfile" type="file" name="file" accept=".csv,text/csv" required><span class="upload-icon">⇧</span><strong id="filename">Drop your CSV here</strong><span>or browse files · UTF-8 CSV · up to ${formatSize(uploadLimit())} · chunked upload</span><span class="browse">Choose CSV file</span></label><label for="import-mode" class="import-mode-label">Import mode</label><select id="import-mode" name="mode" aria-label="Import mode"><option value="replace">Replace existing product dataset</option><option value="append">Add or update products</option></select><p class="inline-message">Replace removes previous products and stock transactions after a valid import. Add or update retains current records.</p><button id="uploadbtn">Import CSV File</button><div id="uploadstate" role="status"></div><progress id="uploadprogress" max="100" value="0" hidden></progress></form><a class="btn" href="/static/sample.csv" download>Sample CSV</a>`)
       +panel('Download reports',['stock','low','sales','purchases'].map(k=>`<a class="btn" href="/api/report/${k}">${k} CSV</a> `).join(''))
       +panel('Start fresh','<p>Clear products, stock transactions and suppliers in your current workspace. This does not affect other visitors.</p><button type="button" id="resetworkspace" class="danger-button" onclick="resetWorkspace()">Clear workspace</button>');
   }
@@ -206,14 +206,100 @@ async function resetWorkspace(){
  const b=$('resetworkspace');
  if(!b||b.disabled||!confirm('Clear all products, suppliers and stock transactions in your workspace? This cannot be undone.'))return;
  b.disabled=true;
- try{await api('/api/reset',{confirm:true});go('Overview');notify('Workspace cleared. Ready for a new CSV.',true);}
+ try{await api('/api/reset',{confirm:true});importTask=null;go('Overview');notify('Workspace cleared. Ready for a new CSV.',true);}
  catch(e){notify(e.message,false);}
  finally{b.disabled=false;}
 }
-function setupUpload(){const f=$('import');if(!f)return;const file=$('csvfile'),zone=$('dropzone'),state=$('uploadstate'),progress=$('uploadprogress'),btn=$('uploadbtn');let busy=false;function selected(){const x=file.files[0];$('filename').textContent=x?`${x.name} · ${formatSize(x.size)}`:'Drop your CSV here';state.textContent='';}file.onchange=selected;zone.ondragover=e=>{e.preventDefault();zone.classList.add('drag')};zone.ondragleave=()=>zone.classList.remove('drag');zone.ondrop=e=>{e.preventDefault();zone.classList.remove('drag');if(!busy&&e.dataTransfer.files.length){file.files=e.dataTransfer.files;selected()}};f.onsubmit=e=>{e.preventDefault();if(busy)return;const x=file.files[0];if(!x||!x.name.toLowerCase().endsWith('.csv')){state.textContent='Choose a valid CSV file.';return}const mode=$('import-mode').value;
- if(mode==='replace'&&!confirm('Replace previous products and their stock transaction history with this CSV? Export your reports first if needed.'))return;
- const reset=$('resetworkspace'), modeSelect=$('import-mode');
- busy=true;btn.disabled=true;file.disabled=true;modeSelect.disabled=true;if(reset)reset.disabled=true;progress.hidden=false;progress.value=0;state.textContent='Uploading…';const fd=new FormData();fd.append('file',x);fd.append('mode',mode);const req=new XMLHttpRequest();req.open('POST','/api/import');req.upload.onprogress=e=>{if(e.lengthComputable){progress.value=100*e.loaded/e.total;state.textContent=`Uploading ${Math.round(progress.value)}%`}};req.upload.onload=()=>{progress.removeAttribute('value');state.textContent='Validating and saving products…'};function finish(msg,ok){busy=false;btn.disabled=false;file.disabled=false;modeSelect.disabled=false;if(reset)reset.disabled=false;progress.value=ok?100:0;state.textContent=msg;notify(msg,ok)}req.onload=()=>{let j;try{j=JSON.parse(req.responseText)}catch{j={error:'Server returned an unexpected response'}}if(req.status>=200&&req.status<300){finish(`${mode==="replace"?"Replaced inventory with":"Imported"} ${j.count} product rows successfully.`,true);file.value='';if(f.isConnected)$('filename').textContent='Drop your CSV here';if(views[page])refresh()}else finish(j.error||'Upload failed',false)};req.onerror=()=>finish('Connection lost. Check the server and retry.',false);req.send(fd)}}
+let importTask=null;
+const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+const uploadLimit=()=>Number(document.body.dataset.maxUploadMb||512)*1024*1024;
+function drawUploadTask(){
+ const t=importTask,f=$('import');
+ if(!t||!f)return;
+ const active=t.active, progress=$('uploadprogress');
+ $('uploadbtn').disabled=active;$('csvfile').disabled=active;
+ $('import-mode').disabled=active;
+ if($('resetworkspace'))$('resetworkspace').disabled=active;
+ $('filename').textContent=active?t.name+' · '+formatSize(t.size):($('csvfile').files[0]?.name||'Drop your CSV here');
+ $('uploadstate').textContent=t.message;
+ progress.hidden=false;progress.value=t.percent||0;
+}
+async function uploadRequest(url,options={},retries=3,timeout=90000){
+ for(let i=0;;i++){
+  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),timeout);
+  try{
+   const r=await fetch(url,{...options,signal:controller.signal,cache:'no-store'});
+   let j;
+   try{j=await r.json()}catch{j={error:'Unexpected response from the server.'}}
+   if(r.ok)return j;
+   const err=Error(j.error||'Upload request failed (HTTP '+r.status+').');
+   err.retryable=r.status>=500&&r.status!==507||r.status===429;
+   throw err;
+  }catch(e){
+   if(i>=retries||e.retryable===false)throw e;
+   if(importTask){importTask.message='Connection interrupted. Retrying…';drawUploadTask();}
+   await pause(700*2**i);
+  }finally{clearTimeout(timer);}
+ }
+}
+async function uploadLargeCSV(file,mode){
+ const t={active:true,name:file.name,size:file.size,percent:0,message:'Preparing CSV upload…',jobId:null,phase:'uploading'};
+ importTask=t;drawUploadTask();
+ try{
+  const start=await uploadRequest('/api/import/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:file.name,size:file.size,mode})},0);
+  t.jobId=start.id;
+  let offset=0, started=performance.now();
+  while(offset<file.size){
+   const end=Math.min(file.size,offset+start.chunk_size);
+   const chunk=file.slice(offset,end);
+   const result=await uploadRequest('/api/import/chunk/'+encodeURIComponent(t.jobId)+'?offset='+offset,{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:chunk});
+   if(!Number.isInteger(result.received)||result.received<=offset||result.received>file.size)throw Error('Invalid upload progress response.');
+   offset=result.received;t.percent=Math.round(offset/file.size*100);
+   const rate=offset/Math.max((performance.now()-started)/1000,.1);
+   t.message='Uploading '+t.percent+'% · '+formatSize(offset)+' / '+formatSize(file.size)+' · '+formatSize(rate)+'/s';
+   drawUploadTask();
+  }
+  t.phase='processing';t.percent=0;t.message='Upload complete. Waiting for validation…';drawUploadTask();
+  let job=await uploadRequest('/api/import/finish/'+encodeURIComponent(t.jobId),{method:'POST'});
+  while(job.state==='queued'||job.state==='processing'||job.state==='uploading'){
+   t.percent=job.state==='processing'?Math.min(99,Math.round(100*job.processed/job.size)):0;
+   t.message=job.state==='queued'?'File uploaded. Waiting for processing…':`Validating and saving · ${number(job.rows)} rows processed · ${t.percent}%`;
+   drawUploadTask();
+   await pause(1000);
+   job=await uploadRequest('/api/import/status/'+encodeURIComponent(t.jobId),{},5,20000);
+  }
+  if(job.state!=='complete')throw Error(job.error||'CSV processing did not finish.');
+  t.active=false;t.percent=100;t.message=(mode==='replace'?'Replaced inventory with ':'Imported ')+number(job.rows)+' product rows successfully.';
+  if($('csvfile'))$('csvfile').value='';
+  drawUploadTask();notify(t.message,true);
+  if(views[page])refresh();
+ }catch(e){
+  if(t.jobId&&t.phase==='uploading'){
+   try{await uploadRequest('/api/import/cancel/'+encodeURIComponent(t.jobId),{method:'POST'},0,10000)}catch{}
+  }
+  t.active=false;t.percent=0;t.message=e.name==='AbortError'?'Connection timed out. Try again or check the dashboard.':e.message;
+  drawUploadTask();notify(t.message,false);
+ }
+}
+function setupUpload(){
+ const f=$('import');if(!f)return;
+ const file=$('csvfile'),zone=$('dropzone'),state=$('uploadstate');
+ function selected(){const x=file.files[0];if(importTask?.active)return;importTask=null;$('filename').textContent=x?`${x.name} · ${formatSize(x.size)}`:'Drop your CSV here';state.textContent=x&&x.size>uploadLimit()?'File exceeds '+formatSize(uploadLimit())+'.':'';$('uploadprogress').hidden=true;}
+ file.onchange=selected;
+ zone.ondragover=e=>{e.preventDefault();zone.classList.add('drag')};
+ zone.ondragleave=()=>zone.classList.remove('drag');
+ zone.ondrop=e=>{e.preventDefault();zone.classList.remove('drag');if(!importTask?.active&&e.dataTransfer.files.length){file.files=e.dataTransfer.files;selected()}};
+ f.onsubmit=e=>{
+  e.preventDefault();if(importTask?.active)return;
+  const x=file.files[0];
+  if(!x||!x.name.toLowerCase().endsWith('.csv')||!x.size){state.textContent='Choose a non-empty CSV file.';return}
+  if(x.size>uploadLimit()){state.textContent='File exceeds '+formatSize(uploadLimit())+'.';return}
+  const mode=$('import-mode').value;
+  if(mode==='replace'&&!confirm('Replace previous products and their stock transaction history with this CSV? Export reports first if needed.'))return;
+  uploadLargeCSV(x,mode);
+ };
+ if(importTask)drawUploadTask();
+}
 function notify(msg,ok){const t=document.createElement('div');t.className='floating-result '+(ok?'good':'bad');t.setAttribute('role','status');t.textContent=msg;document.body.append(t);setTimeout(()=>t.remove(),6500)}
 
 function formatSize(n){const units=["B","KB","MB","GB","TB"];let i=0;while(n>=1024&&i<units.length-1){n/=1024;i++}return `${n.toFixed(i?1:0)} ${units[i]}`}

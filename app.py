@@ -1,19 +1,41 @@
-import os, sqlite3, csv, io, json, statistics
+import os, sqlite3, csv, io, json, statistics, secrets, tempfile, re
 from datetime import date
-from flask import Flask, request, jsonify, render_template, Response, stream_with_context
+from flask import Flask, request, jsonify, render_template, Response, stream_with_context, session
 from dotenv import load_dotenv
 load_dotenv()
 app=Flask(__name__)
 app.config['MAX_CONTENT_LENGTH']=None
 @app.errorhandler(413)
 def too_large(e): return jsonify(error='Upload rejected by server or hosting infrastructure.'),413
-DB=os.getenv('DATABASE_PATH','inventory.db')
-if not os.path.isabs(DB):
- DB=os.path.join(os.path.dirname(os.path.abspath(__file__)), DB)
+# Each anonymous browser receives its own empty SQLite workspace.
+# Do not read or copy the old shared inventory.db, even if it still exists.
+app.secret_key = os.getenv('SECRET_KEY') or secrets.token_hex(32)
+app.config.update(SESSION_COOKIE_NAME='inventra_workspace_v1', SESSION_COOKIE_HTTPONLY=True,
+                  SESSION_COOKIE_SAMESITE='Lax', SESSION_COOKIE_SECURE=bool(os.getenv('RENDER')))
+WORKSPACES = tempfile.TemporaryDirectory(prefix='inventra-workspaces-')
+SCHEMA = """CREATE TABLE IF NOT EXISTS suppliers(id INTEGER PRIMARY KEY,name TEXT NOT NULL,contact TEXT); CREATE TABLE IF NOT EXISTS products(id INTEGER PRIMARY KEY,code TEXT UNIQUE NOT NULL,name TEXT NOT NULL,category TEXT,price REAL CHECK(price>=0),qty INTEGER DEFAULT 0 CHECK(qty>=0),threshold INTEGER DEFAULT 5,supplier INTEGER REFERENCES suppliers(id),active INTEGER DEFAULT 1); CREATE TABLE IF NOT EXISTS movements(id INTEGER PRIMARY KEY,product INTEGER REFERENCES products(id),kind TEXT,qty INTEGER CHECK(qty>0),price REAL,day TEXT,supplier INTEGER REFERENCES suppliers(id));"""
+
+@app.before_request
+def assign_workspace():
+ if request.path == '/' or request.path.startswith('/api/'):
+  token=session.get('workspace')
+  if not isinstance(token,str) or not re.fullmatch(r'[0-9a-f]{48}',token):
+   session['workspace']=secrets.token_hex(24)
+
+@app.after_request
+def private_data_cache(response):
+ if request.path=='/' or request.path.startswith('/api/'):
+  response.headers['Cache-Control']='no-store, private'
+ return response
+
 def db():
- c=sqlite3.connect(DB,timeout=10); c.row_factory=sqlite3.Row; c.execute('PRAGMA foreign_keys=ON'); return c
-with db() as c:
- c.executescript('''CREATE TABLE IF NOT EXISTS suppliers(id INTEGER PRIMARY KEY,name TEXT NOT NULL,contact TEXT); CREATE TABLE IF NOT EXISTS products(id INTEGER PRIMARY KEY,code TEXT UNIQUE NOT NULL,name TEXT NOT NULL,category TEXT,price REAL CHECK(price>=0),qty INTEGER DEFAULT 0 CHECK(qty>=0),threshold INTEGER DEFAULT 5,supplier INTEGER REFERENCES suppliers(id),active INTEGER DEFAULT 1); CREATE TABLE IF NOT EXISTS movements(id INTEGER PRIMARY KEY,product INTEGER REFERENCES products(id),kind TEXT,qty INTEGER CHECK(qty>0),price REAL,day TEXT,supplier INTEGER REFERENCES suppliers(id));''')
+ token=session['workspace']
+ c=sqlite3.connect(os.path.join(WORKSPACES.name,token+'.db'),timeout=10)
+ c.row_factory=sqlite3.Row
+ c.execute('PRAGMA foreign_keys=ON')
+ c.executescript(SCHEMA)
+ return c
+
 def rows(c,q,args=()): return [dict(r) for r in c.execute(q,args)]
 @app.get('/health')
 def health(): return jsonify(status='ok')
@@ -155,11 +177,17 @@ def upload():
  f=request.files.get('file')
  if not f or not f.filename.lower().endswith('.csv'): raise ValueError('Choose a CSV file.')
  reader=csv.DictReader(io.TextIOWrapper(f.stream,encoding='utf-8-sig',newline=''),strict=True)
+ mode=request.form.get('mode','append')
+ if mode not in ('append','replace'): raise ValueError('Invalid import mode.')
  count=0; batch=[]
  try:
   reader.fieldnames=[x.strip().lower() for x in (reader.fieldnames or [])]
   if not {'code','name','price'}.issubset(reader.fieldnames): raise ValueError('CSV requires code,name,price')
   with db() as c:
+   c.execute('BEGIN IMMEDIATE')
+   if mode=='replace':
+    c.execute('DELETE FROM movements')
+    c.execute('DELETE FROM products')
    for d in reader:
     if not any(d.values()): continue
     try:
@@ -172,7 +200,17 @@ def upload():
    if batch: c.executemany('INSERT INTO products(code,name,category,price,threshold,supplier) VALUES(?,?,?,?,?,?) ON CONFLICT(code) DO UPDATE SET name=excluded.name,category=excluded.category,price=excluded.price,threshold=excluded.threshold,supplier=excluded.supplier',batch)
    if not count: raise ValueError('CSV contains no products.')
  except (UnicodeError,csv.Error) as e: raise ValueError('Invalid CSV encoding or format; use UTF-8 CSV.') from e
- return jsonify(ok=True,count=count)
+ return jsonify(ok=True,count=count,mode=mode)
+@app.post('/api/reset')
+def reset_workspace():
+ if not request.is_json or request.json.get('confirm') is not True:
+  raise ValueError('Confirm clearing the workspace first.')
+ with db() as c:
+  c.execute('BEGIN IMMEDIATE')
+  c.execute('DELETE FROM movements')
+  c.execute('DELETE FROM products')
+  c.execute('DELETE FROM suppliers')
+ return jsonify(ok=True)
 @app.get('/api/report/<kind>')
 def report(kind):
  queries={'stock':'SELECT * FROM products','low':'SELECT * FROM products WHERE active=1 AND qty<=threshold','sales':"SELECT * FROM movements WHERE kind='sale'",'purchases':"SELECT * FROM movements WHERE kind='purchase'"}
